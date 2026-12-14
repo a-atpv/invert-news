@@ -2,13 +2,17 @@
 //
 // Every article of news/ that came out after the start (THREADS_SINCE) goes to Threads as one post:
 // its title, its summary, a line that invites into the app, and a card that links to the article
-// on invert.kz. One post per run; .github/workflows/threads.yml runs it at 09:00, 13:00 and 19:00
-// Almaty, so the day's articles go out one by one. Nothing is stored here: what is already out is
-// read from Threads itself, by the link of each post.
+// on invert.kz. The day has three slots, 09:00, 13:00 and 19:00 Almaty (the last one until 22:00),
+// and each gets one post at most, so the day's articles go out one by one. The clock decides, not
+// the trigger: GitHub starts scheduled runs hours late (7.5 to 17 hours in Nov-Dec 2026), so
+// .github/workflows/threads.yml runs this every hour and a run outside a free slot publishes
+// nothing. Nothing is stored here: what is already out is read from Threads itself, by the link
+// of each post.
 //
 // Tasks:
 //   preview  what `post` would do now. Never writes; without a token it shows the next text only.
-//   post     `sync`, then publish the oldest article of today or yesterday that is not out yet.
+//   post     `sync`, then, inside a slot that has no post of ours yet, publish the oldest article
+//            of today or yesterday that is not out yet.
 //   sync     remove the post of an article whose file was deleted, or whose title or summary
 //            changed; the corrected text goes out in the next slot while the article is of today
 //            or yesterday.
@@ -40,6 +44,8 @@ const MIN_ARTICLES = 50; // fewer files in news/ means a broken checkout, not ta
 const LOOK_BACK = 30; // days of the profile read back
 const SETTLE = 2 * 3600_000; // a post younger than this is never taken for a corrected one
 const WARN_BEFORE = 10 * DAY; // a token this close to its end turns the run red
+const SLOTS = [9, 13, 19]; // Almaty hours a slot starts at; one post per slot
+const LAST_HOUR = 22; // from 22:00 to the first slot nothing is published
 
 const env = process.env;
 const task = process.argv[2] || 'preview';
@@ -59,6 +65,19 @@ const timeOf = (stamp) => Date.parse(String(stamp || '').replace(/([+-]\d{2})(\d
 /** Text compared as a reader sees it: case, spaces and line breaks aside. */
 const plain = (text) => String(text || '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
 const days = (ms) => Math.floor(ms / DAY);
+const hhmm = (ms) => new Date(ms + ALMATY).toISOString().slice(11, 16);
+
+/** The moment the slot of `now` started (09:00, 13:00 or 19:00 Almaty), or null at night. */
+export function slotStart(now = Date.now()) {
+  const local = new Date(now + ALMATY);
+  const hour = local.getUTCHours();
+  const slot = SLOTS.filter((h) => h <= hour).pop();
+  if (slot === undefined || hour >= LAST_HOUR) return null;
+  return Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), slot) - ALMATY;
+}
+
+/** Whether one of our posts already came out in the slot that started at `start`. */
+export const slotTaken = (own, start) => own.some((post) => Number.isFinite(post.time) && post.time >= start);
 
 // ---------------------------------------------------------------- the articles and their posts
 
@@ -275,6 +294,8 @@ async function sync({ andPost }) {
   if (!token) {
     if (live) throw new Error('нет секрета THREADS_TOKEN');
     say('ключа нет: что уже вышло в Threads, не проверено');
+    const slot = slotStart();
+    say(slot === null ? `по Алматы ${hhmm(Date.now())}: вне слотов, боевой режим не публиковал бы` : `слот ${hhmm(slot)}, по Алматы ${hhmm(Date.now())}`);
     const next = waiting(articles, [], since || almatyDay(Date.now() - DAY));
     if (!next.length) say('за сегодня и вчера публиковать нечего');
     else await publish(null, next[0]);
@@ -304,11 +325,18 @@ async function sync({ andPost }) {
     }
     const removed = new Set(gone.map(({ post }) => post.id));
     const left = own.filter((post) => !removed.has(post.id));
-    const today = almatyDay();
+    const now = Date.now();
+    const today = almatyDay(now);
     const todays = left.filter((post) => Number.isFinite(post.time) && almatyDay(post.time) === today).length;
+    const slot = slotStart(now);
     if (todays >= PER_DAY) {
       say(`сегодня уже ${todays} поста: больше не публикую`);
+    } else if (slot === null) {
+      say(`по Алматы ${hhmm(now)}: вне слотов (${SLOTS.map((h) => `${h}:00`).join(', ')}, последний до ${LAST_HOUR}:00), не публикую`);
+    } else if (slotTaken(left, slot)) {
+      say(`в слоте ${hhmm(slot)} пост уже вышел, следующий в следующем слоте`);
     } else {
+      say(`слот ${hhmm(slot)}, по Алматы ${hhmm(now)}`);
       let done = false;
       for (const article of waiting(articles, left, start)) {
         const status = await onSite(article.slug);
